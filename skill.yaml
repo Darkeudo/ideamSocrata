@@ -1,0 +1,6 @@
+name: ideam-weather
+description: Consulta clima IDEAM Colombia
+version: 0.1
+
+entrypoint: scripts/ideam.py
+runtime: python3
