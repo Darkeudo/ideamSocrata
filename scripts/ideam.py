@@ -1,15 +1,10 @@
-"""
-IDEAM Weather Data - Colombian Meteorological Station Query
-Usage: python ideam.py <city> [date]
-Example: python ideam.py "Sogamoso"
-         python ideam.py "Bogotá" "2026-04-20"
-Dependencies: requests, pandas
-"""
+""" IDEAM Weather Data - Colombian Meteorological Station Query Usage: python ideam.py <city> [date] Example: python ideam.py "Sogamoso" python ideam.py "Bogotá" "2026-04-20" Dependencies: requests (no pandas required) """
 
 import sys
 import requests
-import pandas as pd
+import csv
 from datetime import datetime, timedelta
+from collections import defaultdict
 
 # ============================================================
 # CONFIG
@@ -43,10 +38,11 @@ UNIT_MAP = {
 # ============================================================
 if len(sys.argv) < 2:
     print("Uso: python ideam.py <ciudad> [fecha YYYY-MM-DD]")
-    print("Ejemplo: python ideam.py \"Bogotá\"")
+    print('Ejemplo: python ideam.py "Bogotá"')
     sys.exit(1)
 
 CIUDAD = sys.argv[1]
+
 if len(sys.argv) > 2:
     target_date = sys.argv[2]
     try:
@@ -68,39 +64,45 @@ print("=" * 65)
 try:
     r = requests.get(
         f"{SOCRATA_BASE}hp9r-jxuu.json",
-        params={"$where": f"lower(municipio) like '%{CIUDAD.lower()}%'", "$limit": 100},
+        params={
+            "$where": f"lower(municipio) like '%{CIUDAD.lower()}%'",
+            "$limit": 100,
+        },
         timeout=15,
     )
     r.raise_for_status()
-    df_cat = pd.DataFrame(r.json())
+    catalog = r.json()
 except Exception as e:
     print(f"❌ Error al consultar catálogo: {e}")
     sys.exit(1)
 
-if len(df_cat) == 0:
-    print(f"❌ No se encontraron estaciones para \"{CIUDAD}\"")
+if not catalog:
+    print(f'❌ No se encontraron estaciones para "{CIUDAD}"')
     print("\n💡 Intenta con diferentes nombres o verifica la ortografía.")
-    print("   Ej: Bogotá, Medellín, Cali, Barranquilla, Sogamoso")
+    print("  Ej: Bogotá, Medellín, Cali, Barranquilla, Sogamoso")
     sys.exit(1)
 
-# Handle duplicate cities (same name, different departments)
-df_cat["codigo_10"] = df_cat["codigoestacion"].astype(str).str.zfill(10)
+# Normalize station codes — field is "codigo" in the catalog, "codigoestacion" in variable datasets
+for s in catalog:
+    raw = str(s.get("codigo", s.get("codigoestacion", "")))
+    s["codigo_10"] = raw.zfill(10)
 
-deptos = df_cat["departamento"].dropna().unique()
+# Handle duplicate cities (same name, different departments)
+deptos = list(set(s.get("departamento", "") for s in catalog if s.get("departamento")))
 if len(deptos) > 1:
-    print(f"\n⚠️  '{CIUDAD}' aparece en {len(deptos)} departamentos:")
+    print(f"\n⚠️ '{CIUDAD}' aparece en {len(deptos)} departamentos:")
     for i, d in enumerate(deptos):
-        n = len(df_cat[df_cat["departamento"] == d])
+        n = sum(1 for s in catalog if s.get("departamento") == d)
         print(f"  {i + 1}. {d} ({n} estaciones)")
     print(f"  {len(deptos) + 1}. Todos")
     try:
         opt = int(input("\nSelecciona departamento [1]: ") or "1")
         if opt <= len(deptos):
-            df_cat = df_cat[df_cat["departamento"] == deptos[opt - 1]]
+            catalog = [s for s in catalog if s.get("departamento") == deptos[opt - 1]]
     except (ValueError, IndexError):
         pass
 
-print(f"\nEstaciones encontradas: {len(df_cat)}")
+print(f"\nEstaciones encontradas: {len(catalog)}")
 
 # ============================================================
 # STEP 2: ACTIVE AUTOMATIC STATIONS
@@ -109,19 +111,34 @@ print("\n" + "=" * 65)
 print("📡 Filtrando estaciones AUTOMÁTICAS y ACTIVAS")
 print("=" * 65)
 
-df_active = df_cat[
-    (df_cat["estado"].str.contains("Activa", case=False, na=False)) &
-    (df_cat["categoria"].str.contains("AUT|Automática", case=False, na=False))
+# Prefer: estado=Activa AND tecnologia contains "Automática"
+active = [
+    s for s in catalog
+    if "Activa" in str(s.get("estado", ""))
+    and "Autom" in str(s.get("tecnologia", ""))
 ]
 
-if len(df_active) == 0:
-    print("⚠️  No hay estaciones AUT activas → usando todas las encontradas")
-    df_active = df_cat
+# Fallback: estado=Activa AND categoria contains "AUT" or "Automática"
+if not active:
+    active = [
+        s for s in catalog
+        if "Activa" in str(s.get("estado", ""))
+        and ("AUT" in str(s.get("categoria", "")) or "Autom" in str(s.get("categoria", "")))
+    ]
 
-codes = df_active["codigo_10"].tolist()
+# Last fallback: all active
+if not active:
+    print("⚠️ No hay estaciones automáticas activas → usando todas las activas")
+    active = [s for s in catalog if "Activa" in str(s.get("estado", ""))]
+
+if not active:
+    print("⚠️ No hay estaciones activas → usando todas las encontradas")
+    active = catalog
+
+codes = [s["codigo_10"] for s in active]
 print(f"Estaciones a consultar: {len(codes)}")
-for _, e in df_active.iterrows():
-    print(f"  • {e['codigo_10']}  {e['nombre']}")
+for s in active:
+    print(f"  • {s['codigo_10']} {s.get('nombre', '')} [{s.get('tecnologia', s.get('categoria', ''))}]")
 
 # ============================================================
 # STEP 3: CHECK AVAILABLE VARIABLES
@@ -140,17 +157,19 @@ for v_name, ds_id in DATASETS.items():
         r = requests.get(
             f"{SOCRATA_BASE}{ds_id}.json",
             params={"$where": where_base, "$limit": 1},
-            timeout=10,
+            timeout=20,
         )
         if r.status_code == 200 and r.json():
             data = r.json()
-            stations_with_data = list(set(d.get("codigoestacion", "") for d in data if d.get("codigoestacion")))
+            stations_with_data = list(set(
+                d.get("codigoestacion", "") for d in data if d.get("codigoestacion")
+            ))
             available[v_name] = {"dataset": ds_id, "stations": stations_with_data}
             print(f"  ✅ {v_name:20s} → {stations_with_data}")
         else:
             print(f"  ❌ {v_name:20s} → sin datos")
     except Exception:
-        print(f"  ⚠️  {v_name:20s} → error")
+        print(f"  ⚠️ {v_name:20s} → error")
 
 if not available:
     print("\n❌ Ninguna variable tiene datos para estas estaciones.")
@@ -177,18 +196,23 @@ for v_name, info in available.items():
                     "$limit": 500,
                     "$order": "fechaobservacion",
                 },
-                timeout=10,
+                timeout=20,
             )
             data = r.json()
             if data:
-                df = pd.DataFrame(data)
-                df["valor"] = pd.to_numeric(df["valorobservado"], errors="coerce")
-                df["hora"] = pd.to_datetime(df["fechaobservacion"]).dt.hour
-                avgs = df.groupby("hora")["valor"].mean().to_dict()
-
-                if st not in hourly:
-                    hourly[st] = {}
-                hourly[st][v_name] = avgs
+                hour_vals = defaultdict(list)
+                for d in data:
+                    try:
+                        hora = int(d["fechaobservacion"][11:13])
+                        val = float(d["valorobservado"])
+                        hour_vals[hora].append(val)
+                    except (KeyError, ValueError, IndexError):
+                        pass
+                avgs = {h: sum(v) / len(v) for h, v in hour_vals.items()}
+                if avgs:
+                    if st not in hourly:
+                        hourly[st] = {}
+                    hourly[st][v_name] = avgs
         except Exception:
             pass
 
@@ -196,16 +220,17 @@ for v_name, info in available.items():
 # DISPLAY RESULTS
 # ============================================================
 print("\n" + "=" * 65)
-print("🌡️  RESULTADOS POR ESTACIÓN")
+print("🌡️ RESULTADOS POR ESTACIÓN")
 print("=" * 65)
 
 for st, vars_data in hourly.items():
-    name_row = df_active[df_active["codigo_10"] == st]
-    st_name = name_row.iloc[0]["nombre"] if len(name_row) > 0 else st
+    name_rows = [s for s in active if s["codigo_10"] == st]
+    st_name = name_rows[0].get("nombre", st) if name_rows else st
+    alt = name_rows[0].get("altitud", "?") if name_rows else "?"
 
     print(f"\n📍 {st_name}")
-    print(f"   Código: {st}")
-    print(f"   ─" * 32)
+    print(f"   Código: {st} | Altitud: {alt} m")
+    print(f"   {'─' * 45}")
 
     all_hours = set()
     for v_name, hours in vars_data.items():
@@ -216,30 +241,35 @@ for st, vars_data in hourly.items():
         continue
 
     # Header
-    units = [UNIT_MAP.get(v, "") for v in vars_data.keys()]
-    print(f"   {'Hora':<8}", end="")
+    header = "   Hora   "
     for v_name in vars_data:
-        print(f"  {v_name}", end="")
-    print()
+        u = UNIT_MAP.get(v_name, "")
+        header += f" {v_name}({u})"
+    print(header)
+    print("   " + "-" * (len(header) - 3))
 
     for h in sorted(all_hours):
-        print(f"   {h:02d}:00  ", end="")
+        line = f"   {h:02d}:00  "
         for v_name in vars_data:
             val = vars_data[v_name].get(h)
             if val is not None:
-                print(f"  {val:>8.1f}", end="")
+                line += f" {val:>8.1f}     "
             else:
-                print(f"  {'—':>8}", end="")
-        print()
+                line += f"     —      "
+        print(line)
 
     # Save per-station CSV
-    rows = []
-    for v_name in vars_data:
-        for h in sorted(all_hours):
-            rows.append({"hora": f"{h:02d}:00", v_name: vars_data[v_name].get(h)})
-    df_out = pd.DataFrame(rows)
     csv_path = f"datos_{st}_{target_date}.csv"
-    df_out.to_csv(csv_path, index=False)
+    with open(csv_path, "w", newline="") as f:
+        var_names = list(vars_data.keys())
+        writer = csv.writer(f)
+        writer.writerow(["hora"] + var_names)
+        for h in sorted(all_hours):
+            row = [f"{h:02d}:00"]
+            for v_name in var_names:
+                val = vars_data[v_name].get(h)
+                row.append(f"{val:.1f}" if val is not None else "")
+            writer.writerow(row)
     print(f"   💾 {csv_path}")
 
 print("\n" + "=" * 65)
